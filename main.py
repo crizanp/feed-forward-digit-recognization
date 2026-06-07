@@ -2,20 +2,17 @@
 Neural Network Visualizer — MNIST Digit Recognition
 ====================================================
 Controls:
-  T  — start / pause training
-  C  — clear screen stats
-  Q / ESC — quit
-
-Files needed in same folder:
-  main.py
-  Objects.py
-  mnist_mapped.csv
-
-Install requirements:
-  pip install pygame torch torchvision scikit-learn pandas numpy
+  T        — start / pause training
+  D        — toggle Draw mode
+  R        — clear drawing
+  S        — save model weights
+  SPACE    — predict from your drawing
+  C        — reset accuracy counter
+  ESC/Q    — quit
 """
 
 import sys
+import os
 import numpy as np
 import pandas as pd
 import pygame
@@ -31,35 +28,31 @@ from Objects import Box, Neuron, Connection
 # ─────────────────────────────────────────────────────────────────
 # LOAD DATA
 # ─────────────────────────────────────────────────────────────────
-print("Loading mnist_mapped.csv …")
+print("Loading CSV...")
 data = pd.read_csv("mnist_test.csv")
 
-# Auto-detect label column
-print("Columns:", data.columns[:5].tolist())
 label_col = None
 for col in data.columns:
-    if "label" in col.lower() or col == "0":
+    if "label" in col.lower():
         label_col = col
         break
 if label_col is None:
-    label_col = data.columns[0]   # assume first column is label
-print(f"Using '{label_col}' as label column")
+    label_col = data.columns[0]
+print(f"Label column: '{label_col}'")
 
 labels   = data[label_col].values
 features = data.drop(columns=[label_col]).values.astype(np.float32) / 255.0
+
 X_train, X_test, y_train, y_test = train_test_split(
     features, labels, test_size=0.2, random_state=42, stratify=labels
 )
 
 X_train_t = torch.tensor(X_train, dtype=torch.float32)
-X_test_t  = torch.tensor(X_test,  dtype=torch.float32)
 y_train_t = torch.tensor(y_train, dtype=torch.long)
-y_test_t  = torch.tensor(y_test,  dtype=torch.long)
 
 train_dataset = torch.utils.data.TensorDataset(X_train_t, y_train_t)
 train_loader  = torch.utils.data.DataLoader(train_dataset, batch_size=64, shuffle=True)
-
-print(f"  Train: {len(X_train)}   Test: {len(X_test)}")
+print(f"Train: {len(X_train)}  Test: {len(X_test)}")
 
 # ─────────────────────────────────────────────────────────────────
 # MODEL
@@ -74,15 +67,32 @@ class MNISTNet(nn.Module):
     def forward(self, x):
         x = torch.relu(self.fc1(x))
         x = torch.relu(self.fc2(x))
-        return self.fc3(x)          # raw logits
+        return self.fc3(x)
 
 model     = MNISTNet()
 criterion = nn.CrossEntropyLoss()
 optimizer = optim.Adam(model.parameters(), lr=0.001)
 
+# ── Auto-load saved weights ──────────────────────────────────────
+if os.path.exists("model_weights.pth"):
+    model.load_state_dict(torch.load("model_weights.pth",
+                                     map_location=torch.device("cpu")))
+    model.eval()
+    print(">>> Saved model loaded — no training needed!")
+    print(">>> Press D to draw and SPACE to predict!")
+else:
+    print(">>> No saved model — press T to train, then S to save.")
+
 def softmax_np(x):
     e = np.exp(x - np.max(x))
     return e / e.sum()
+
+def run_inference(pixel_array):
+    with torch.no_grad():
+        inp    = torch.tensor(pixel_array, dtype=torch.float32).unsqueeze(0)
+        logits = model(inp)[0].numpy()
+    p = softmax_np(logits)
+    return int(np.argmax(p)), p
 
 # ─────────────────────────────────────────────────────────────────
 # PYGAME SETUP
@@ -92,17 +102,21 @@ pygame.init()
 WIDTH, HEIGHT = 1280, 800
 win   = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Neural Network Visualizer")
-clock = pygame.font.SysFont("consolas", 20)
-small = pygame.font.SysFont("consolas", 14)
+fnt   = pygame.font.SysFont("consolas", 20, bold=True)
+fnt_s = pygame.font.SysFont("consolas", 14)
+fnt_b = pygame.font.SysFont("consolas", 52, bold=True)
+fnt_h = pygame.font.SysFont("consolas", 26, bold=True)
 clk   = pygame.time.Clock()
 
-BG    = (10, 12, 22)
-WHITE = (230, 235, 255)
-GREY  = (100, 110, 140)
-GREEN = (50, 210, 80)
-RED   = (220, 55, 55)
-CYAN  = (50, 200, 220)
-GOLD  = (255, 200, 50)
+BG     = (10, 12, 22)
+WHITE  = (230, 235, 255)
+GREY   = (100, 110, 140)
+GREEN  = (50, 210, 80)
+RED    = (220, 55, 55)
+CYAN   = (50, 200, 220)
+GOLD   = (255, 200, 50)
+ORANGE = (255, 140, 30)
+PURPLE = (160, 80, 255)
 
 DIGIT_COLORS = [
     (255, 80, 80), (80, 180, 255), (80, 220, 100), (255, 200, 50),
@@ -111,13 +125,13 @@ DIGIT_COLORS = [
 ]
 
 # ─────────────────────────────────────────────────────────────────
-# LAYOUT — pixel grid (left quarter of screen)
+# GRID LAYOUT
 # ─────────────────────────────────────────────────────────────────
-INPUT_SIZE   = 28
-GRID_W       = WIDTH // 4 - 10          # ~305 px
-CELL         = GRID_W / INPUT_SIZE      # size of one pixel cell
-GRID_X       = 8
-GRID_Y       = HEIGHT // 2 - (GRID_W // 2)   # vertically centred
+INPUT_SIZE = 28
+GRID_W     = WIDTH // 4 - 10
+CELL       = GRID_W / INPUT_SIZE
+GRID_X     = 8
+GRID_Y     = int(HEIGHT // 2 - GRID_W // 2)
 
 box_list = []
 for row in range(INPUT_SIZE):
@@ -127,16 +141,15 @@ for row in range(INPUT_SIZE):
         box_list.append(Box((x, y), CELL))
 
 # ─────────────────────────────────────────────────────────────────
-# LAYOUT — neural network diagram (right 3/4 of screen)
+# NETWORK DIAGRAM
 # ─────────────────────────────────────────────────────────────────
-NET_X_START  = WIDTH // 4 + 10          # where the network starts
-NET_X_END    = WIDTH - 120
-NET_Y_TOP    = 40
-NET_Y_BOT    = HEIGHT - 40
+NET_X_START = WIDTH // 4 + 10
+NET_X_END   = WIDTH - 130
+NET_Y_TOP   = 40
+NET_Y_BOT   = HEIGHT - 40
 
-# Number of neurons we SHOW per layer (not all 128/64 — too many lines)
-SHOW         = [20, 32, 20, 10]         # input sample, h1, h2, output
-LAYER_NAMES  = ["Input\n(784)", "Hidden 1\n(128)", "Hidden 2\n(64)", "Output\n(10)"]
+SHOW        = [20, 32, 20, 10]
+LAYER_NAMES = ["Input\n(784)", "Hidden 1\n(128)", "Hidden 2\n(64)", "Output\n(10)"]
 
 layer_xs = [
     NET_X_START + i * (NET_X_END - NET_X_START) // (len(SHOW) - 1)
@@ -147,150 +160,104 @@ def make_ys(n):
     if n == 1: return [(NET_Y_TOP + NET_Y_BOT) // 2]
     return [int(NET_Y_TOP + i * (NET_Y_BOT - NET_Y_TOP) / (n - 1)) for i in range(n)]
 
-neural      = []   # list of lists of Neuron
-connections = []   # list of lists of Connection
+neural      = []
+connections = []
 
 for li, (n, lx) in enumerate(zip(SHOW, layer_xs)):
-    ys  = make_ys(n)
-    layer = [Neuron(lx, y) for y in ys]
+    layer = [Neuron(lx, y) for y in make_ys(n)]
     neural.append(layer)
 
 for li in range(1, len(neural)):
     layer_conns = [Connection(a, b) for a in neural[li-1] for b in neural[li]]
     connections.append(layer_conns)
 
-# Index maps: which real neuron indices do our visible neurons correspond to?
-# Input: evenly spaced from 784
 inp_idx = np.linspace(0, 783, SHOW[0], dtype=int)
-# H1: evenly spaced from 128
 h1_idx  = np.linspace(0, 127, SHOW[1], dtype=int)
-# H2: evenly spaced from 64
 h2_idx  = np.linspace(0,  63, SHOW[2], dtype=int)
 
-# ─────────────────────────────────────────────────────────────────
-# HELPERS
-# ─────────────────────────────────────────────────────────────────
-def update_connection_weights():
-    """Read current model weights and assign sampled values to visual connections."""
-    W1 = model.fc1.weight.detach().cpu().numpy()  # (128, 784)
-    W2 = model.fc2.weight.detach().cpu().numpy()  # (64,  128)
-    W3 = model.fc3.weight.detach().cpu().numpy()  # (10,   64)
-
-    # inp → h1 connections
+def update_weights():
+    W1 = model.fc1.weight.detach().cpu().numpy()
+    W2 = model.fc2.weight.detach().cpu().numpy()
+    W3 = model.fc3.weight.detach().cpu().numpy()
     for ci, conn in enumerate(connections[0]):
-        ai = ci // SHOW[1]    # which input neuron (shown index)
-        bi = ci  % SHOW[1]    # which h1 neuron (shown index)
-        real_inp = inp_idx[ai]
-        real_h1  = h1_idx[bi]
-        conn.val = float(W1[real_h1, real_inp])
-
-    # h1 → h2 connections
+        ai, bi = ci // SHOW[1], ci % SHOW[1]
+        conn.val = float(W1[h1_idx[bi], inp_idx[ai]])
     for ci, conn in enumerate(connections[1]):
-        ai = ci // SHOW[2]
-        bi = ci  % SHOW[2]
-        real_h1 = h1_idx[ai]
-        real_h2 = h2_idx[bi]
-        conn.val = float(W2[real_h2, real_h1])
-
-    # h2 → output connections
+        ai, bi = ci // SHOW[2], ci % SHOW[2]
+        conn.val = float(W2[h2_idx[bi], h1_idx[ai]])
     for ci, conn in enumerate(connections[2]):
-        ai = ci // SHOW[3]
-        bi = ci  % SHOW[3]
-        real_h2 = h2_idx[ai]
-        conn.val = float(W3[bi, real_h2])
+        ai, bi = ci // SHOW[3], ci % SHOW[3]
+        conn.val = float(W3[bi, h2_idx[ai]])
 
-
-def update_neuron_activations(sample_x, output_logits):
-    """Set neuron brightness based on activations from a forward pass."""
+def update_activations(pixel_array, probs):
     with torch.no_grad():
-        x_t  = torch.tensor(sample_x, dtype=torch.float32).unsqueeze(0)
-        a1   = torch.relu(model.fc1(x_t)).squeeze().numpy()   # (128,)
-        a2   = torch.relu(model.fc2(
-                    torch.relu(model.fc1(x_t)))).squeeze().numpy()   # (64,)
-
-    # normalise 0-1 for colour
-    def norm(v): mx = v.max(); return v/mx if mx>0 else v
-
+        x_t = torch.tensor(pixel_array, dtype=torch.float32).unsqueeze(0)
+        a1  = torch.relu(model.fc1(x_t)).squeeze().numpy()
+        a2  = torch.relu(model.fc2(
+              torch.relu(model.fc1(x_t)))).squeeze().numpy()
+    def norm(v): mx = v.max(); return v/mx if mx > 0 else v
     a1n = norm(a1); a2n = norm(a2)
+    for i, n in enumerate(neural[0]): n.activation = float(pixel_array[inp_idx[i]])
+    for i, n in enumerate(neural[1]): n.activation = float(a1n[h1_idx[i]])
+    for i, n in enumerate(neural[2]): n.activation = float(a2n[h2_idx[i]])
+    for i, n in enumerate(neural[3]): n.activation = float(probs[i])
 
-    # Input layer — raw pixel values
-    for i, n in enumerate(neural[0]):
-        n.activation = float(sample_x[inp_idx[i]])
+def draw_text(surf, text, x, y, f, color=WHITE):
+    surf.blit(f.render(text, True, color), (x, y))
 
-    # H1
-    for i, n in enumerate(neural[1]):
-        n.activation = float(a1n[h1_idx[i]])
+update_weights()
 
-    # H2
-    for i, n in enumerate(neural[2]):
-        n.activation = float(a2n[h2_idx[i]])
-
-    # Output — softmax probabilities
-    probs = softmax_np(output_logits)
-    for i, n in enumerate(neural[3]):
-        n.activation = float(probs[i])
-
-    return probs
-
-
-def draw_text(surface, text, x, y, fnt, color=WHITE):
-    s = fnt.render(text, True, color)
-    surface.blit(s, (x, y))
-
-
-def draw_panel(surface, x, y, w, h, col=(18,22,38), border=(40,50,80)):
-    pygame.draw.rect(surface, col,    (x,y,w,h), border_radius=8)
-    pygame.draw.rect(surface, border, (x,y,w,h), 1, border_radius=8)
-
+# ─────────────────────────────────────────────────────────────────
+# STATE
+# ─────────────────────────────────────────────────────────────────
+mode         = "stopped"
+draw_mode    = False
+user_canvas  = np.zeros(784, dtype=np.float32)
+has_result   = False       # True only after SPACE is pressed
+predicted    = -1
+probs        = np.ones(10) * 0.1
+target_label = None
+batch_count  = 0
+correct      = 0
+epoch_count  = 0
+batch_iter   = iter(train_loader)
+sample_x     = np.zeros(784)
+running      = True
 
 # ─────────────────────────────────────────────────────────────────
 # MAIN LOOP
 # ─────────────────────────────────────────────────────────────────
-mode           = "stopped"
-batch_iterator = iter(train_loader)
-output_logits  = None
-target_label   = None
-batch_count    = 0
-correct        = 0
-sample_x       = np.zeros(784)    # current sample pixels
-probs          = np.ones(10) * 0.1
-predicted      = -1
-epoch_count    = 0
-running        = True
-
-update_connection_weights()       # initialise with random weights
-
 while running:
     clk.tick(30)
     win.fill(BG)
 
-    # ── TRAINING STEP ───────────────────────────────────────────
-    if mode == "train":
+    # ── TRAINING ────────────────────────────────────────────────
+    if mode == "train" and not draw_mode:
         try:
-            batch_data, batch_labels = next(batch_iterator)
+            batch_data, batch_labels = next(batch_iter)
         except StopIteration:
-            batch_iterator = iter(train_loader)
-            epoch_count   += 1
-            batch_data, batch_labels = next(batch_iterator)
+            batch_iter   = iter(train_loader)
+            epoch_count += 1
+            batch_data, batch_labels = next(batch_iter)
 
-        # Use first sample in batch for display
-        sample_x = batch_data[0].numpy()                # (784,)
+        sample_x = batch_data[0].numpy()
         for b, box in enumerate(box_list):
             box.val = float(sample_x[b])
 
-        # Forward + backward
         optimizer.zero_grad()
-        output     = model(batch_data)
-        loss       = criterion(output, batch_labels)
+        output = model(batch_data)
+        loss   = criterion(output, batch_labels)
         loss.backward()
         optimizer.step()
 
-        output_logits = output[0].detach().cpu().numpy()   # first sample
-        target_label  = int(batch_labels[0].item())
+        logits       = output[0].detach().cpu().numpy()
+        target_label = int(batch_labels[0].item())
+        probs        = softmax_np(logits)
+        predicted    = int(np.argmax(probs))
+        has_result   = True
 
-        update_connection_weights()
-        probs     = update_neuron_activations(sample_x, output_logits)
-        predicted = int(np.argmax(probs))
+        update_weights()
+        update_activations(sample_x, probs)
 
         batch_count += 1
         if predicted == target_label:
@@ -304,16 +271,15 @@ while running:
     # ── DRAW NEURONS ────────────────────────────────────────────
     for li, layer in enumerate(neural):
         for ni, neuron in enumerate(layer):
-            if li == len(neural) - 1:        # output layer
-                is_best = (ni == predicted and predicted >= 0)
+            if li == len(neural) - 1:
+                is_best = (ni == predicted and has_result)
                 col = DIGIT_COLORS[ni] if is_best else (40, 40, 60)
                 neuron.draw(win, color=col, radius=14)
-                # probability label
-                p_txt = small.render(f"{probs[ni]*100:.1f}%", True,
-                                     DIGIT_COLORS[ni] if is_best else GREY)
+                p_txt = fnt_s.render(
+                    f"{probs[ni]*100:.1f}%" if has_result else "-- ",
+                    True, DIGIT_COLORS[ni] if is_best else GREY)
                 win.blit(p_txt, (neuron.x + 18, neuron.y - 8))
-                # digit label
-                d_txt = clock.render(str(ni), True, DIGIT_COLORS[ni])
+                d_txt = fnt.render(str(ni), True, DIGIT_COLORS[ni])
                 win.blit(d_txt, (neuron.x - 8, neuron.y - 10))
             else:
                 neuron.draw(win)
@@ -321,40 +287,83 @@ while running:
     # ── DRAW PIXEL GRID ─────────────────────────────────────────
     for box in box_list:
         box.draw(win)
-    # Grid border
-    pygame.draw.rect(win, CYAN,
-                     (GRID_X-1, GRID_Y-1, GRID_W+2, GRID_W+2), 2)
+    border_col = ORANGE if draw_mode else CYAN
+    pygame.draw.rect(win, border_col,
+                     (GRID_X-2, GRID_Y-2, GRID_W+4, GRID_W+4), 3)
 
     # ── LAYER LABELS ────────────────────────────────────────────
-    for li, (lx, name) in enumerate(zip(layer_xs, LAYER_NAMES)):
+    for lx, name in zip(layer_xs, LAYER_NAMES):
         for row, line in enumerate(name.split("\n")):
-            t = small.render(line, True, GREY)
-            win.blit(t, (lx - t.get_width()//2, HEIGHT - 36 + row*15))
+            t = fnt_s.render(line, True, GREY)
+            win.blit(t, (lx - t.get_width()//2, HEIGHT - 36 + row * 15))
 
-    # ── HUD (top-left) ──────────────────────────────────────────
-    hud_y = 10
-    mode_col = GREEN if mode == "train" else RED
-    draw_text(win, f"[T] {'TRAINING' if mode=='train' else 'PAUSED'}",
-              GRID_X, hud_y, clock, mode_col); hud_y += 28
+    # ── HUD ─────────────────────────────────────────────────────
+    hy = 10
+    if draw_mode:
+        # --- DRAW MODE HUD ---
+        draw_text(win, "DRAW MODE", GRID_X, hy, fnt, ORANGE); hy += 30
 
-    if target_label is not None:
-        draw_text(win, f"Target : {target_label}", GRID_X, hud_y, clock, WHITE); hud_y += 26
-        draw_text(win, f"Predict: {predicted}",    GRID_X, hud_y, clock,
-                  GREEN if predicted == target_label else RED); hud_y += 26
-        acc = (correct / batch_count * 100) if batch_count > 0 else 0
-        draw_text(win, f"Accuracy: {acc:.1f}%  ({correct}/{batch_count})",
-                  GRID_X, hud_y, clock, GOLD); hud_y += 26
-        draw_text(win, f"Batches: {batch_count}  Epoch: {epoch_count}",
-                  GRID_X, hud_y, small, GREY); hud_y += 22
+        pixels_drawn = int((user_canvas > 0.05).sum())
 
-    # ── RESULT BOX (top-right) ──────────────────────────────────
-    if predicted >= 0:
-        rx = WIDTH - 115
-        draw_panel(win, rx-10, 10, 120, 80)
-        draw_text(win, "Prediction", rx, 14, small, GREY)
-        big = pygame.font.SysFont("consolas", 52, bold=True)
-        bt  = big.render(str(predicted), True, DIGIT_COLORS[predicted])
-        win.blit(bt, (rx + 30, 28))
+        if not has_result:
+            # Prompt user to draw and press SPACE
+            draw_text(win, f"Pixels: {pixels_drawn}/784", GRID_X, hy, fnt_s, GREY); hy += 22
+            pygame.draw.rect(win, (30, 80, 30),
+                             (GRID_X, hy, GRID_W, 44), border_radius=8)
+            pygame.draw.rect(win, GREEN,
+                             (GRID_X, hy, GRID_W, 44), 2, border_radius=8)
+            draw_text(win, "  SPACE = Predict", GRID_X + 10, hy + 12, fnt, GREEN)
+            hy += 56
+            draw_text(win, "R = clear drawing", GRID_X, hy, fnt_s, GREY); hy += 20
+            draw_text(win, "D = exit draw mode", GRID_X, hy, fnt_s, GREY)
+        else:
+            # Show result
+            draw_text(win, "RESULT:", GRID_X, hy, fnt_s, GREY); hy += 22
+            big_col = DIGIT_COLORS[predicted]
+            draw_text(win, str(predicted), GRID_X + 10, hy, fnt_b, big_col); hy += 65
+            conf = probs[predicted] * 100
+            conf_col = GREEN if conf > 70 else GOLD if conf > 40 else RED
+            draw_text(win, f"Confidence: {conf:.1f}%", GRID_X, hy, fnt, conf_col); hy += 28
+
+            # confidence bar
+            bw = GRID_W
+            pygame.draw.rect(win, (30, 35, 55), (GRID_X, hy, bw, 14), border_radius=4)
+            pygame.draw.rect(win, conf_col,
+                             (GRID_X, hy, int(bw * conf / 100), 14), border_radius=4)
+            hy += 24
+
+            draw_text(win, "R = draw again", GRID_X, hy, fnt_s, GREY); hy += 18
+            draw_text(win, "D = exit draw mode", GRID_X, hy, fnt_s, GREY)
+
+    else:
+        # --- TRAINING HUD ---
+        mode_col = GREEN if mode == "train" else RED
+        draw_text(win, f"[T] {'TRAINING' if mode=='train' else 'PAUSED'}",
+                  GRID_X, hy, fnt, mode_col); hy += 28
+        if target_label is not None:
+            draw_text(win, f"Target : {target_label}", GRID_X, hy, fnt, WHITE);  hy += 26
+            draw_text(win, f"Predict: {predicted}",    GRID_X, hy, fnt,
+                      GREEN if predicted == target_label else RED); hy += 26
+            acc = (correct / batch_count * 100) if batch_count > 0 else 0
+            draw_text(win, f"Accuracy: {acc:.1f}%  ({correct}/{batch_count})",
+                      GRID_X, hy, fnt, GOLD); hy += 26
+            draw_text(win, f"Batches: {batch_count}  Epoch: {epoch_count}",
+                      GRID_X, hy, fnt_s, GREY)
+
+    # ── BOTTOM HINT BAR ─────────────────────────────────────────
+    hints = "T=Train/Pause   D=Draw digit   SPACE=Predict   R=Clear   S=Save model   ESC=Quit"
+    ht = fnt_s.render(hints, True, (55, 60, 85))
+    win.blit(ht, (GRID_X, HEIGHT - 18))
+
+    # ── PREDICTION BOX TOP RIGHT ────────────────────────────────
+    if has_result and predicted >= 0:
+        rx = WIDTH - 120
+        pygame.draw.rect(win, (18, 22, 38), (rx-10, 8, 125, 85), border_radius=8)
+        pygame.draw.rect(win, DIGIT_COLORS[predicted],
+                         (rx-10, 8, 125, 85), 2, border_radius=8)
+        draw_text(win, "Prediction", rx, 12, fnt_s, GREY)
+        bt = fnt_b.render(str(predicted), True, DIGIT_COLORS[predicted])
+        win.blit(bt, (rx + 35, 26))
 
     pygame.display.flip()
 
@@ -362,13 +371,87 @@ while running:
     for event in pygame.event.get():
         if event.type == QUIT:
             running = False
-        if event.type == KEYDOWN:
+
+        elif event.type == KEYDOWN:
+
             if event.key in (K_ESCAPE, K_q):
                 running = False
-            if event.key == K_t:
+
+            # T — train / pause
+            elif event.key == K_t:
+                if draw_mode:
+                    draw_mode  = False
+                    has_result = False
                 mode = "stopped" if mode == "train" else "train"
-            if event.key == K_c:
-                batch_count = 0; correct = 0
+
+            # D — toggle draw mode
+            elif event.key == K_d:
+                draw_mode = not draw_mode
+                if draw_mode:
+                    mode       = "stopped"
+                    has_result = False
+                    predicted  = -1
+                    probs      = np.ones(10) * 0.1
+                    user_canvas[:] = 0
+                    for box in box_list: box.val = 0
+                    print(">>> DRAW MODE ON  — draw then press SPACE to predict")
+                else:
+                    has_result = False
+                    print(">>> DRAW MODE OFF")
+
+            # SPACE — predict from drawing
+            elif event.key == K_SPACE:
+                if draw_mode and user_canvas.max() > 0.05:
+                    predicted, probs = run_inference(user_canvas)
+                    update_activations(user_canvas, probs)
+                    has_result = True
+                    print(f">>> Predicted: {predicted}  ({probs[predicted]*100:.1f}%)")
+                elif draw_mode:
+                    print(">>> Draw something first!")
+
+            # R — clear canvas
+            elif event.key == K_r:
+                user_canvas[:] = 0
+                for box in box_list: box.val = 0
+                has_result = False
+                predicted  = -1
+                probs      = np.ones(10) * 0.1
+                print(">>> Canvas cleared — draw again")
+
+            # S — save model
+            elif event.key == K_s:
+                torch.save(model.state_dict(), "model_weights.pth")
+                print(">>> Model saved to model_weights.pth")
+
+            # C — reset stats
+            elif event.key == K_c:
+                batch_count = 0
+                correct     = 0
+                print(">>> Stats reset")
+
+        # ── MOUSE DRAWING ────────────────────────────────────────
+        elif event.type in (MOUSEMOTION, MOUSEBUTTONDOWN):
+            if draw_mode and pygame.mouse.get_pressed()[0]:
+                mx, my = pygame.mouse.get_pos()
+                col = int((mx - GRID_X) / CELL)
+                row = int((my - GRID_Y) / CELL)
+                if 0 <= col < 28 and 0 <= row < 28:
+                    for dr in range(-2, 3):
+                        for dc in range(-2, 3):
+                            r2, c2 = row + dr, col + dc
+                            if 0 <= r2 < 28 and 0 <= c2 < 28:
+                                dist = (dr*dr + dc*dc) ** 0.5
+                                strength = max(0, 1 - dist / 2.5)
+                                idx = r2 * 28 + c2
+                                user_canvas[idx] = min(1.0,
+                                    user_canvas[idx] + strength * 0.6)
+                    for b, box in enumerate(box_list):
+                        box.val = float(user_canvas[b])
+                    # reset result when drawing changes
+                    if has_result:
+                        has_result = False
+                        predicted  = -1
+                        probs      = np.ones(10) * 0.1
 
 pygame.quit()
 sys.exit()
